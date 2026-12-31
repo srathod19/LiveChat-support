@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+sqlalchemy[asyncio]>=2
+asyncpg
+alembic
+redis
+pyjwt
+bcrypt
+pydantic-settings
+email-validator
