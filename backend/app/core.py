@@ -11,11 +11,15 @@ class Settings(BaseSettings):
     admin_email: str
     admin_password: str
     max_open_chats: int = 200
+    session_limit_per_min: int = 1500   # per IP; must allow 20 new chats/s
+    login_limit_per_min: int = 100      # per IP; failed logins lock after 5
+    smtp_host: str = "mailpit"
+    smtp_port: int = 1025
 
 cfg = Settings()
-engine = create_async_engine(cfg.database_url, pool_size=20, max_overflow=20)
+engine = create_async_engine(cfg.database_url, pool_size=10, max_overflow=10)
 Session = async_sessionmaker(engine, expire_on_commit=False)
-redis = Redis.from_url(cfg.redis_url, decode_responses=True)
+redis = Redis.from_url(cfg.redis_url, decode_responses=True, max_connections=20000)
 
 def make_token(sub, kind: str, hours: int = 12) -> str:
     return jwt.encode({"sub": str(sub), "kind": kind, "exp": int(time.time()) + hours * 3600},

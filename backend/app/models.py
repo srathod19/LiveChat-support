@@ -1,7 +1,7 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import ForeignKey, UniqueConstraint, func, DateTime, String
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 class Base(DeclarativeBase):
@@ -29,6 +29,11 @@ class Inbox(Base):
     allowed_origins: Mapped[list[str]] = mapped_column(ARRAY(String))
     enabled: Mapped[bool] = mapped_column(default=True)
     auto_assign: Mapped[bool] = mapped_column(default=True)
+    website_url: Mapped[str] = mapped_column(default="")
+    greeting: Mapped[str] = mapped_column(default="Hi! How can we help?")
+    theme_color: Mapped[str] = mapped_column(default="#2563eb")
+    form_enabled: Mapped[bool] = mapped_column(default=False)
+    form_fields: Mapped[list] = mapped_column(JSONB, default=list)
 
 class Access(Base):
     __tablename__ = "inbox_access"
@@ -42,6 +47,10 @@ class Conversation(Base):
     assignee_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
     status: Mapped[str] = mapped_column(default="open")
     last_seq: Mapped[int] = mapped_column(default=0)
+    answers: Mapped[list] = mapped_column(JSONB, default=list)
+    visitor: Mapped[dict] = mapped_column(JSONB, default=dict)
+    last_replier_id: Mapped[uuid.UUID | None]
+    staff_read_seq: Mapped[int] = mapped_column(default=0)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
 class Message(Base):
@@ -54,4 +63,19 @@ class Message(Base):
     client_msg_id: Mapped[str]
     sender: Mapped[str]                    # visitor | staff
     body: Mapped[str]
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc),
+                                                 server_default=func.now())
+
+class Event(Base):
+    """Staff-only timeline entry. Never published to a visitor channel."""
+    __tablename__ = "conversation_events"
+    id: Mapped[uuid.UUID] = pk()
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"), index=True)
+    body: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(default=lambda: datetime.now(timezone.utc))
+
+class Transcript(Base):
+    """One row per conversation; locking it stops a double send."""
+    __tablename__ = "transcripts"
+    conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id"), primary_key=True)
+    sent_at: Mapped[datetime | None]

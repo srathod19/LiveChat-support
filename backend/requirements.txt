@@ -8,3 +8,6 @@ pyjwt
 bcrypt
 pydantic-settings
 email-validator
+arq
+pytest
+httpx

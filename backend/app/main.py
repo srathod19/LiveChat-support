@@ -2,40 +2,29 @@ import asyncio
 import json
 import secrets
 import uuid
+from contextlib import suppress
 from typing import Literal
 import bcrypt
 import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, EmailStr, Field, ValidationError
-from sqlalchemy import select
-from .core import Session, make_token, over_limit, read_token, redis
+from sqlalchemy import select, update
+from .agents import router as agent_router
+from .core import Session, cfg, make_token, over_limit, read_token, redis
 from .models import Access, Conversation, Inbox, Message, User
-from .services import as_event, assign, can_access, publish, save_message
+from .deps import admin, current_user, get_db
+from .admin import check_answers, inbox_out, router
+from .conversations import router as conversation_router
+from .services import as_event, assign, can_access, drain, notify, publish, save_message
 
 app = FastAPI(title="Live Chat")
 # Tokens travel in headers, not cookies. The real origin check is in the handlers.
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
-bearer = HTTPBearer()
 
-async def get_db():
-    async with Session() as db:
-        yield db
-
-async def current_user(c: HTTPAuthorizationCredentials = Depends(bearer), db=Depends(get_db)) -> User:
-    try:
-        user = await db.get(User, uuid.UUID(read_token(c.credentials, "staff")))
-    except (jwt.PyJWTError, ValueError):
-        user = None
-    if not user or not user.active:
-        raise HTTPException(401, "not authenticated")
-    return user
-
-def admin(user: User = Depends(current_user)) -> User:
-    if user.role != "admin":
-        raise HTTPException(403, "admin only")
-    return user
+app.include_router(router)
+app.include_router(conversation_router)
+app.include_router(agent_router)
 
 class Login(BaseModel):
     email: str = Field(max_length=200)
@@ -56,6 +45,8 @@ class Status(BaseModel):
 
 class NewSession(BaseModel):
     widget_key: str = Field(max_length=100)
+    answers: dict[str, str] = Field(default_factory=dict, max_length=20)
+    page: str = Field("", max_length=500)
 
 class Send(BaseModel):
     client_msg_id: str = Field(min_length=1, max_length=64)
@@ -65,7 +56,7 @@ class Send(BaseModel):
 async def login(data: Login, request: Request, db=Depends(get_db)):
     ip = request.headers.get("x-real-ip", "?")
     fails = f"fail:{data.email.lower()}:{ip}"
-    if await over_limit(f"login:{ip}", 20, 60) or int(await redis.get(fails) or 0) >= 5:
+    if await over_limit(f"login:{ip}", cfg.login_limit_per_min, 60) or int(await redis.get(fails) or 0) >= 5:
         raise HTTPException(429, "too many attempts")
     user = await db.scalar(select(User).where(User.email == data.email.lower(), User.active))
     ok = user and await asyncio.to_thread(bcrypt.checkpw, data.password.encode(), user.password_hash.encode())
@@ -100,26 +91,19 @@ async def add_inbox(data: NewInbox, _=Depends(admin), db=Depends(get_db)):
 async def set_status(data: Status, user: User = Depends(current_user), db=Depends(get_db)):
     user.status = data.status
     await db.commit()
-    if data.status == "online":  # drain the queue, oldest first
-        queued = (await db.scalars(select(Conversation)
-                  .where(Conversation.assignee_id.is_(None), Conversation.status == "open")
-                  .order_by(Conversation.created_at))).all()
-        for conv in queued:
-            done = await assign(db, conv)
-            await db.commit()
-            if done:
-                await publish([f"agent:{conv.assignee_id}"],
-                              {"type": "assigned", "conversation_id": str(conv.id)})
+    if data.status == "online":
+        await drain(db)
     return {"status": data.status}
 
 @app.post("/api/widget/sessions", status_code=201)
 async def new_session(data: NewSession, request: Request, origin: str = Header(""), db=Depends(get_db)):
-    if await over_limit(f"session:{request.headers.get('x-real-ip', '?')}", 30, 60):
+    if await over_limit(f"session:{request.headers.get('x-real-ip', '?')}", cfg.session_limit_per_min, 60):
         raise HTTPException(429, "slow down")
     inbox = await db.scalar(select(Inbox).where(Inbox.widget_key == data.widget_key))
     if not inbox or not inbox.enabled or origin not in inbox.allowed_origins:
         raise HTTPException(403, "widget not allowed")
-    conv = Conversation(inbox_id=inbox.id)
+    conv = Conversation(inbox_id=inbox.id, answers=check_answers(inbox, data.answers),
+                        visitor={"page": data.page, "browser": request.headers.get("user-agent", "")[:300]})
     db.add(conv)
     await db.flush()
     done = await assign(db, conv)
@@ -132,9 +116,12 @@ async def forward(ws: WebSocket, pubsub):
     try:
         async for item in pubsub.listen():
             if item["type"] == "message":
+                if item["data"] == '{"type": "revoke"}':
+                    return await ws.close(code=4001)  # access changed: reconnect and re-check
                 await ws.send_text(item["data"])
     except Exception:
-        await ws.close(code=1012)  # Redis lost: client reconnects and resyncs
+        with suppress(Exception):  # the client may already be gone
+            await ws.close(code=1012)  # Redis lost: client reconnects and resyncs
 
 async def replay(ws: WebSocket, db, conv_id, after: int):
     rows = await db.scalars(select(Message).where(Message.conversation_id == conv_id, Message.seq > after)
@@ -142,7 +129,11 @@ async def replay(ws: WebSocket, db, conv_id, after: int):
     for m in rows:
         await ws.send_json(as_event(m))
 
-async def handle_send(ws: WebSocket, db, conv_id, sender: str, frame: dict, limit_key: str):
+async def typing(conv_id, sender: str):
+    if not await over_limit(f"typing:{sender}:{conv_id}", 10, 10):
+        await publish([f"conv:{conv_id}"], {"type": "typing", "conversation_id": str(conv_id), "sender": sender})
+
+async def handle_send(ws: WebSocket, db, conv_id, sender: str, frame: dict, limit_key: str, user: User | None = None):
     try:
         data = Send.model_validate(frame)
     except ValidationError:
@@ -150,10 +141,12 @@ async def handle_send(ws: WebSocket, db, conv_id, sender: str, frame: dict, limi
     if await over_limit(limit_key, 20, 10):
         return await ws.send_json({"type": "error", "detail": "rate limited",
                                    "client_msg_id": data.client_msg_id})
-    msg, conv = await save_message(db, conv_id, sender, data.client_msg_id, data.body)
+    msg, conv, changed = await save_message(db, conv_id, sender, data.client_msg_id, data.body, user)
     await ws.send_json({"type": "ack", "client_msg_id": data.client_msg_id, "seq": msg.seq})
     channels = [f"conv:{conv.id}"] + ([f"agent:{conv.assignee_id}"] if conv.assignee_id else [])
     await publish(channels, as_event(msg))
+    if changed:
+        await notify(conv)
 
 @app.websocket("/ws/visitor")
 async def visitor_ws(ws: WebSocket):
@@ -172,9 +165,12 @@ async def visitor_ws(ws: WebSocket):
         task = asyncio.create_task(forward(ws, pubsub))
         while True:
             frame = await ws.receive_json()
+            if frame.get("type") == "typing":
+                await typing(conv_id, "visitor")
+                continue
             async with Session() as db:
                 await handle_send(ws, db, conv_id, "visitor", frame, f"msg:{conv_id}")
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, RuntimeError):  # RuntimeError: socket already closed
         pass
     except (jwt.PyJWTError, KeyError, ValueError, TypeError, asyncio.TimeoutError):
         await ws.close(code=1008)
@@ -205,11 +201,18 @@ async def staff_ws(ws: WebSocket):
                 if not conv or not await can_access(db, user, conv.inbox_id):
                     await ws.send_json({"type": "error", "detail": "forbidden"})
                 elif frame["type"] == "join":
-                    await pubsub.subscribe(f"conv:{conv_id}")
+                    await pubsub.subscribe(f"conv:{conv_id}", f"staff:{conv_id}")
                     await replay(ws, db, conv_id, int(frame.get("after_seq", 0)))
+                elif frame["type"] == "typing":
+                    await typing(conv_id, "staff")
+                elif frame["type"] == "read":
+                    seq = min(int(frame["seq"]), conv.last_seq)
+                    await db.execute(update(Conversation).where(Conversation.id == conv_id,
+                                     Conversation.staff_read_seq < seq).values(staff_read_seq=seq))
+                    await db.commit()
                 elif frame["type"] == "send":
-                    await handle_send(ws, db, conv_id, "staff", frame, f"msg:{user_id}:{conv_id}")
-    except WebSocketDisconnect:
+                    await handle_send(ws, db, conv_id, "staff", frame, f"msg:{user_id}:{conv_id}", user)
+    except (WebSocketDisconnect, RuntimeError):  # RuntimeError: socket already closed
         pass
     except (jwt.PyJWTError, KeyError, ValueError, TypeError, asyncio.TimeoutError):
         await ws.close(code=1008)
@@ -226,13 +229,5 @@ async def visible_inboxes(db, user: User):
 
 @app.get("/api/inboxes")
 async def list_inboxes(user: User = Depends(current_user), db=Depends(get_db)):
-    return [{"id": i.id, "name": i.name, "widget_key": i.widget_key,
-             "allowed_origins": i.allowed_origins} for i in await visible_inboxes(db, user)]
+    return [inbox_out(i) for i in await visible_inboxes(db, user)]
 
-@app.get("/api/conversations")
-async def list_conversations(user: User = Depends(current_user), db=Depends(get_db)):
-    names = {i.id: i.name for i in await visible_inboxes(db, user)}
-    rows = await db.scalars(select(Conversation).where(Conversation.inbox_id.in_(names))
-                            .order_by(Conversation.created_at.desc()).limit(100))
-    return [{"id": c.id, "inbox": names[c.inbox_id], "status": c.status,
-             "assignee_id": c.assignee_id, "mine": c.assignee_id == user.id} for c in rows]

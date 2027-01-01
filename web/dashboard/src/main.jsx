@@ -1,18 +1,30 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import Admin from "./Admin.jsx";
+import Chat from "./Chat.jsx";
+import "./style.css";
 
-const API = "http://localhost:8000";
-let token = sessionStorage.getItem("token");
+export const API = "http://localhost:8000";
+export let token = sessionStorage.getItem("token");
+export const values = (e) => { e.preventDefault(); return Object.fromEntries(new FormData(e.target)); };
 
-async function call(path, method = "GET", body) {
+export async function call(path, method = "GET", body) {
   const res = await fetch(API + path, { method, body: body && JSON.stringify(body),
     headers: { "Content-Type": "application/json", ...(token && { Authorization: `Bearer ${token}` }) } });
-  if (!res.ok) throw new Error((await res.json()).detail?.toString() || res.status);
-  return res.json();
+  if (!res.ok) {
+    const { detail } = await res.json().catch(() => ({}));
+    throw new Error(typeof detail === "string" ? detail : `Request failed (${res.status})`);
+  }
+  return res.status === 204 ? null : res.json();
 }
-const values = (e) => { e.preventDefault(); return Object.fromEntries(new FormData(e.target)); };
+
+export function Avatar({ name }) {
+  const hue = [...name].reduce((n, ch) => n + ch.charCodeAt(0), 0) % 360;
+  return <span aria-hidden="true" className="avatar" style={{ background: `hsl(${hue} 55% 38%)` }}>{name.slice(0, 2).toUpperCase()}</span>;
+}
 
 function Login({ onDone }) {
+  const [error, setError] = useState("");
   const submit = async (e) => {
     try {
       const r = await call("/api/login", "POST", values(e));
@@ -20,100 +32,89 @@ function Login({ onDone }) {
       sessionStorage.setItem("token", token);
       sessionStorage.setItem("role", r.role);
       onDone(r.role);
-    } catch (err) { alert(err.message); }
+    } catch (err) { setError(err.message); }
   };
-  return <form onSubmit={submit}><h2>Staff login</h2>
-    <input name="email" placeholder="email" /><input name="password" type="password" placeholder="password" />
-    <button>Log in</button></form>;
+  return <div className="login-page"><form className="card login" onSubmit={submit}><div className="logo">SD</div><h1>Support desk</h1><p className="sub">Sign in to answer your visitors</p>
+    <label>Email<input name="email" type="email" autoComplete="username" required /></label>
+    <label>Password<input name="password" type="password" autoComplete="current-password" required /></label>
+    <p role="alert" className="error">{error}</p><button className="primary">Log in</button></form></div>;
 }
 
-function Admin() {
+function Inbox({ role }) {
+  const [filter, setFilter] = useState({ view: "all", status: "", inbox_id: "" });
+  const [convs, setConvs] = useState([]);
   const [inboxes, setInboxes] = useState([]);
-  const load = () => call("/api/inboxes").then(setInboxes);
-  useEffect(() => { load(); }, []);
-  const addInbox = async (e) => {
-    const f = values(e);
-    await call("/api/inboxes", "POST", { name: f.name, allowed_origins: f.origins.split(",").map((s) => s.trim()) });
-    load();
-  };
-  const addAgent = async (e) => {
-    const f = values(e);
-    try {
-      await call("/api/agents", "POST", { email: f.email, password: f.password, inbox_ids: [f.inbox] });
-      alert("Agent created");
-    } catch (err) { alert(err.message); }
-  };
-  return <details open><summary>Admin setup</summary>
-    <form onSubmit={addInbox}><input name="name" placeholder="Inbox name" required />
-      <input name="origins" defaultValue="http://localhost:8080" required /><button>Create inbox</button></form>
-    <form onSubmit={addAgent}><input name="email" placeholder="Agent email" required />
-      <input name="password" type="password" placeholder="Password (8+)" required />
-      <select name="inbox">{inboxes.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}</select>
-      <button>Add agent</button></form>
-    {inboxes.map((i) => <pre key={i.id}>{i.name}: {`<script src="http://localhost:8080/widget.js" data-widget-key="${i.widget_key}" data-api-url="${API}" async></script>`}</pre>)}
-  </details>;
-}
-
-function Chat({ id }) {
-  const [msgs, setMsgs] = useState({});
-  const [state, setState] = useState("Connecting...");
-  const ws = useRef(), outbox = useRef(new Map());
+  const [open, setOpen] = useState(null);
+  const reload = useRef(() => {});
+  useEffect(() => { call("/api/inboxes").then(setInboxes).catch(() => {}); }, []);
   useEffect(() => {
-    let closed = false, timer;
+    const query = new URLSearchParams(Object.entries(filter).filter(([, v]) => v));
+    reload.current = () => call("/api/conversations?" + query).then(setConvs).catch(() => {});
+    reload.current();
+    const timer = setInterval(() => reload.current(), 5000);
+    return () => clearInterval(timer);
+  }, [filter]);
+  useEffect(() => { // live pushes for my assignments and transfers; polling covers the rest
+    let sock, timer, pending, closed = false;
     const connect = () => {
-      const sock = (ws.current = new WebSocket(API.replace("http", "ws") + "/ws/staff"));
-      sock.onopen = () => {
-        sock.send(JSON.stringify({ token }));
-        sock.send(JSON.stringify({ type: "join", conversation_id: id, after_seq: 0 }));
-        for (const frame of outbox.current.values()) sock.send(frame);
-        setState("");
+      sock = new WebSocket(API.replace("http", "ws") + "/ws/staff");
+      sock.onopen = () => sock.send(JSON.stringify({ token }));
+      sock.onmessage = () => { // at most one reload per second
+        if (!pending) pending = setTimeout(() => { pending = null; reload.current(); }, 1000);
       };
-      sock.onmessage = (e) => {
-        const m = JSON.parse(e.data);
-        if (m.type === "message" && m.conversation_id === id) setMsgs((old) => ({ ...old, [m.seq]: m }));
-        if (m.type === "ack") outbox.current.delete(m.client_msg_id);
-        if (m.type === "error") setState(m.detail);
-      };
-      sock.onclose = () => { if (!closed) { setState("Reconnecting..."); timer = setTimeout(connect, 1500); } };
+      sock.onclose = () => { if (!closed) timer = setTimeout(connect, 2000); };
     };
     connect();
-    return () => { closed = true; clearTimeout(timer); ws.current.close(); };
-  }, [id]);
-  const send = (e) => {
-    const { body } = values(e);
-    if (!body.trim()) return;
-    const cid = Date.now().toString(36) + Math.random().toString(36).slice(2);
-    const frame = JSON.stringify({ type: "send", conversation_id: id, client_msg_id: cid, body });
-    outbox.current.set(cid, frame);
-    if (ws.current.readyState === 1) ws.current.send(frame);
-    e.target.reset();
-  };
-  return <section>{Object.values(msgs).sort((a, b) => a.seq - b.seq).map((m) =>
-      <p key={m.seq}><b>{m.sender}:</b> {m.body}</p>)}
-    <small>{state}</small><form onSubmit={send}><input name="body" maxLength={4000} placeholder="Reply" /><button>Send</button></form></section>;
+    return () => { closed = true; clearTimeout(timer); sock.close(); };
+  }, []);
+  const pick = (key, label, options) => <select aria-label={label} value={filter[key]}
+    onChange={(e) => setFilter({ ...filter, [key]: e.target.value })}>
+    {options.map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select>;
+  const conv = convs.find((c) => c.id === open?.id) || open;
+  return <div className={"shell" + (conv ? " chatting" : "")}>
+    <aside>
+      <div className="filters">
+        {pick("view", "View", [["all", "All"], ["mine", "Mine"], ["unassigned", "Unassigned"]])}
+        {pick("status", "Filter by status", [["", "Any status"], ["open", "Open"], ["pending", "Pending"], ["resolved", "Resolved"]])}
+        {pick("inbox_id", "Inbox", [["", "All inboxes"], ...inboxes.map((i) => [i.id, i.name])])}
+      </div>
+      {!convs.length && <p className="empty">No conversations match.</p>}
+      <ul>{convs.map((c) => <li key={c.id}><button className={c.id === conv?.id ? "selected" : ""} onClick={() => setOpen(c)}>
+        <Avatar name={c.answers[0]?.value || "Visitor"} /><strong>{c.answers[0]?.value || "Visitor " + c.id.slice(0, 6)}</strong>
+        <span className={"badge " + c.status}>{c.status}</span>
+        <small>{c.inbox} · {c.assignee || "unassigned"}{c.unread > 0 && <b className="unread">{c.unread} new</b>}</small></button></li>)}</ul>
+    </aside>
+    {conv ? <Chat key={conv.id} conv={conv} onBack={() => setOpen(null)} onChange={() => reload.current()} />
+      : <p className="empty placeholder">Select a conversation.</p>}
+  </div>;
 }
 
 function App() {
   const [role, setRole] = useState(token && sessionStorage.getItem("role"));
-  const [convs, setConvs] = useState([]);
-  const [open, setOpen] = useState(null);
+  const [tab, setTab] = useState("inbox");
+  const [me, setMe] = useState(null);
   useEffect(() => {
     if (!role) return;
-    const load = () => call("/api/conversations").then(setConvs).catch(() => {});
-    load();
-    const t = setInterval(load, 3000);
-    return () => clearInterval(t);
+    call("/api/me").then((user) => { setMe(user); document.title = user.email + " · Support desk"; })
+      .catch(() => { sessionStorage.clear(); location.reload(); });
   }, [role]);
+  const setStatus = async (status) => { await call("/api/me/status", "PUT", { status }); setMe({ ...me, status }); };
   if (!role) return <Login onDone={setRole} />;
+  if (!me) return <p className="empty">Loading...</p>;
   return <>
-    <button onClick={() => { sessionStorage.clear(); location.reload(); }}>Log out</button>
-    {role === "agent" && <select defaultValue="" onChange={(e) => call("/api/me/status", "PUT", { status: e.target.value })}>
-      <option value="" disabled>Set status</option><option>online</option><option>busy</option><option>offline</option></select>}
-    {role === "admin" && <Admin />}
-    <main><aside><h3>Conversations</h3>{convs.map((c) =>
-      <button key={c.id} onClick={() => setOpen(c.id)}>
-        {c.inbox} · {c.id.slice(0, 6)} · {c.mine ? "mine" : c.assignee_id ? "assigned" : "unassigned"}</button>)}</aside>
-      {open && <Chat key={open} id={open} />}</main>
+    <header><div className="brand"><span className="logo small">SD</span><b>Support desk</b></div>
+      <nav>
+        {role === "admin" && ["inbox", "setup"].map((t) =>
+          <button key={t} className={tab === t ? "selected" : ""} onClick={() => setTab(t)}>{t === "inbox" ? "Inbox" : "Setup"}</button>)}
+        {role === "agent" && <select aria-label="My status" className={"status " + me.status} value={me.status} onChange={(e) => setStatus(e.target.value)}>
+          <option value="online">● Online</option><option value="busy">● Busy</option><option value="offline">● Offline</option></select>}
+        <div className="me"><Avatar name={me.email} /><div><strong>{me.email.split("@")[0]}</strong><small>{me.role} · {me.email}</small></div></div>
+        <button onClick={async () => {
+          if (role === "agent") await setStatus("offline").catch(() => {});
+          sessionStorage.clear(); location.reload(); }}>Log out</button>
+      </nav>
+    </header>
+    {tab === "setup" ? <Admin /> : <Inbox role={role} />}
   </>;
 }
 createRoot(document.getElementById("root")).render(<App />);
