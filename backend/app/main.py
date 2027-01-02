@@ -105,7 +105,7 @@ async def new_session(data: NewSession, request: Request, origin: str = Header("
     conv = Conversation(inbox_id=inbox.id, answers=check_answers(inbox, data.answers),
                         visitor={"page": data.page, "browser": request.headers.get("user-agent", "")[:300]})
     db.add(conv)
-    await db.flush()
+    await db.commit()  # durable first, before taking the assignment lock
     done = await assign(db, conv)
     await db.commit()
     if done:

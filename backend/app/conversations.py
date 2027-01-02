@@ -78,9 +78,11 @@ async def transfer(data: Transfer, conv: Conversation = Depends(allowed),
     old = conv.assignee_id
     if old != target.id:
         conv.assignee_id = target.id
-        note = f". Note: {data.note}" if data.note else ""
         verb = "transferred" if old else "assigned"
-        db.add(Event(conversation_id=conv.id, body=f"{user.email} {verb} this to {target.email}{note}"))
+        db.add(Event(conversation_id=conv.id, body=f"{user.email} {verb} this to {target.email}"))
+        await db.flush()
+    if data.note.strip():  # its own entry, so the dashboard can highlight it
+        db.add(Event(conversation_id=conv.id, body=f"Internal note from {user.email}: {data.note.strip()}"))
     await db.commit()
     await notify(conv, old)
     return {"assignee": target.email}

@@ -17,9 +17,10 @@ export default function Agents({ inboxes }) {
   const load = () => call("/api/agents").then(setAgents);
   useEffect(() => { load(); }, []);
   const run = (promise) => promise.then(() => { setNote("Saved"); load(); }, (e) => setNote(e.message));
+  const [access, setAccess] = useState({ all_inboxes: true, inbox_ids: [] });
   const add = (e) => {
     const f = values(e);
-    run(call("/api/agents", "POST", f));
+    run(call("/api/agents", "POST", { ...f, ...access }));
     e.target.reset();
   };
   const patch = (n, change) => setAgents(agents.map((a, i) => (i === n ? { ...a, ...change } : a)));
@@ -27,7 +28,8 @@ export default function Agents({ inboxes }) {
     <h2>Agents</h2>
     <form onSubmit={add}><input name="email" type="email" placeholder="New agent email" required />
       <input name="password" type="password" placeholder="Password (8+)" minLength={8} required />
-      <button className="primary">Add agent</button></form>
+      <button className="primary">Add agent</button>
+      <Access agent={access} inboxes={inboxes} onChange={(c) => setAccess({ ...access, ...c })} /></form>
     <p role="status">{note}</p>
     {agents.map((a, n) => <div className="card" key={a.id}>
       <strong>{a.email}</strong> <small>{a.status}</small>

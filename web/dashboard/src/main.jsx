@@ -40,8 +40,11 @@ function Login({ onDone }) {
     <p role="alert" className="error">{error}</p><button className="primary">Log in</button></form></div>;
 }
 
-function Inbox({ role }) {
-  const [filter, setFilter] = useState({ view: "all", status: "", inbox_id: "" });
+function Inbox({ me }) {
+  const [toast, setToast] = useState("");
+  const openId = useRef(null);
+  const notice = (text) => { setToast(text); setTimeout(() => setToast(""), 3500); };
+  const [filter, setFilter] = useState({ view: me.role === "agent" ? "mine" : "all", status: "", inbox_id: "" });
   const [convs, setConvs] = useState([]);
   const [inboxes, setInboxes] = useState([]);
   const [open, setOpen] = useState(null);
@@ -49,7 +52,14 @@ function Inbox({ role }) {
   useEffect(() => { call("/api/inboxes").then(setInboxes).catch(() => {}); }, []);
   useEffect(() => {
     const query = new URLSearchParams(Object.entries(filter).filter(([, v]) => v));
-    reload.current = () => call("/api/conversations?" + query).then(setConvs).catch(() => {});
+    reload.current = () => call("/api/conversations?" + query).then(async (list) => {
+      setConvs(list);
+      const id = openId.current;
+      if (id && !list.some((c) => c.id === id)) { // moved out of this view: keep its details current
+        const fresh = (await call("/api/conversations")).find((c) => c.id === id);
+        if (fresh && openId.current === id) setOpen(fresh);
+      }
+    }).catch(() => {});
     reload.current();
     const timer = setInterval(() => reload.current(), 5000);
     return () => clearInterval(timer);
@@ -71,10 +81,12 @@ function Inbox({ role }) {
     onChange={(e) => setFilter({ ...filter, [key]: e.target.value })}>
     {options.map(([v, text]) => <option key={v} value={v}>{text}</option>)}</select>;
   const conv = convs.find((c) => c.id === open?.id) || open;
+  openId.current = conv?.id;
   return <div className={"shell" + (conv ? " chatting" : "")}>
     <aside>
       <div className="filters">
-        {pick("view", "View", [["all", "All"], ["mine", "Mine"], ["unassigned", "Unassigned"]])}
+        <div className="tabs" role="group" aria-label="View">{[["mine", "Mine"], ["unassigned", "Unassigned"], ["all", "All"]].map(([v, text]) =>
+          <button key={v} aria-pressed={filter.view === v} onClick={() => setFilter({ ...filter, view: v })}>{text}</button>)}</div>
         {pick("status", "Filter by status", [["", "Any status"], ["open", "Open"], ["pending", "Pending"], ["resolved", "Resolved"]])}
         {pick("inbox_id", "Inbox", [["", "All inboxes"], ...inboxes.map((i) => [i.id, i.name])])}
       </div>
@@ -84,8 +96,10 @@ function Inbox({ role }) {
         <span className={"badge " + c.status}>{c.status}</span>
         <small>{c.inbox} · {c.assignee || "unassigned"}{c.unread > 0 && <b className="unread">{c.unread} new</b>}</small></button></li>)}</ul>
     </aside>
-    {conv ? <Chat key={conv.id} conv={conv} onBack={() => setOpen(null)} onChange={() => reload.current()} />
-      : <p className="empty placeholder">Select a conversation.</p>}
+    {conv ? <Chat key={conv.id} conv={conv} me={me} onBack={() => setOpen(null)}
+        onMoved={(email) => { notice("Chat moved to " + email); if (filter.view === "mine") setOpen(null); reload.current(); }} onChange={() => reload.current()} />
+      : <div className="placeholder"><div className="logo">SD</div><h2>No chat selected</h2><p>Pick a conversation from the list.</p></div>}
+    {toast && <p className="toast" role="status">{toast}</p>}
   </div>;
 }
 
@@ -114,7 +128,7 @@ function App() {
           sessionStorage.clear(); location.reload(); }}>Log out</button>
       </nav>
     </header>
-    {tab === "setup" ? <Admin /> : <Inbox role={role} />}
+    {tab === "setup" ? <Admin /> : <Inbox me={me} />}
   </>;
 }
 createRoot(document.getElementById("root")).render(<App />);

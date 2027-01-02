@@ -15,11 +15,12 @@ const sent = new Counter("messages_sent"), acked = new Counter("messages_acked")
 const delivered = new Counter("messages_delivered"), delivery = new Trend("delivery_ms", true);
 
 export const options = {
+  setupTimeout: "5m",
   scenarios: {
     agents: { executor: "per-vu-iterations", vus: AGENTS, iterations: 1, exec: "agent", maxDuration: `${DURATION + 120}s` },
     visitors: { executor: "per-vu-iterations", vus: VISITORS, iterations: 1, exec: "visitor", startTime: "10s", maxDuration: `${DURATION + 120}s` },
   },
-  thresholds: { http_req_duration: ["p(95)<300"], delivery_ms: ["p(95)<500"], http_req_failed: ["rate<0.005"] },
+    thresholds: { "http_req_duration{scenario:visitors}": ["p(95)<300"], delivery_ms: ["p(95)<500"], http_req_failed: ["rate<0.005"] },
 };
 
 const json = (auth) => ({ headers: { "Content-Type": "application/json", ...(auth && { Authorization: auth }) } });

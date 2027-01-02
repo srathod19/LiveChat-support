@@ -24,6 +24,9 @@ async def assign(db, conv: Conversation) -> bool:
     """Round robin. The advisory lock serialises assignment across all instances
     and is released at commit, so the caller must commit promptly."""
     await db.execute(text("SELECT pg_advisory_xact_lock(1)"))
+    # Don't hold the global lock while the disk flushes. Safe here: the conversation is already
+    # durable, so a lost assignment only leaves it queued. Messages stay fully synchronous.
+    await db.execute(text("SET LOCAL synchronous_commit = off"))
     await db.refresh(conv, with_for_update=True)
     inbox = await db.get(Inbox, conv.inbox_id)
     if conv.assignee_id or conv.status != "open" or not inbox.auto_assign:
